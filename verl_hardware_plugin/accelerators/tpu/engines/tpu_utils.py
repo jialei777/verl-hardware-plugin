@@ -1687,6 +1687,40 @@ def pack_micro_batches_into_bins(
     return mbs, mb_indices
 
 
+def sort_micro_batches_by_tokens(
+    micro_batches: list[TensorDict], indices: Optional[list[list[int]]]
+) -> tuple[list[TensorDict], Optional[list[list[int]]]]:
+    """Stable-sorts micro-batches (and their index lists) by real token count, fullest first."""
+
+    def _tokens(mb: TensorDict) -> int:
+        ids = mb["input_ids"]
+        return int(ids.values().numel()) if getattr(ids, "is_nested", False) else int(ids.numel())
+
+    order = sorted(range(len(micro_batches)), key=lambda k: -_tokens(micro_batches[k]))
+    sorted_mbs = [micro_batches[k] for k in order]
+    sorted_indices = [indices[k] for k in order] if indices is not None else None
+    return sorted_mbs, sorted_indices
+
+
+def assign_tier_bin_slots(micro_batches: list[TensorDict], bin_slot_len: int, tag: str = "") -> list[int]:
+    """Gives every micro-batch padded below ``bin_slot_len`` (a smaller static tier) one bin of its padded length.
+
+    With multi-tier ``static_micro_batch_lens`` and static-bin packing, a micro-batch whose cross-rank padded length
+    (``tpu_padded_seq_len``) snapped to a tier smaller than ``bin_slot_len`` cannot be laid out in ``bin_slot_len``
+    rows; it holds at most that many real tokens, so it runs as a single row of the tier length
+    (``mb_bin_slot_len``). Returns the per-micro-batch padded lengths (logged once on global rank 0).
+    """
+    padded: list[int] = []
+    for mb in micro_batches:
+        p = int(unwrap_metadata(tu.get_non_tensor_data(data=mb, key="tpu_padded_seq_len", default=0)) or 0)
+        padded.append(p)
+        if bin_slot_len > 0 and 0 < p < bin_slot_len:
+            tu.assign_non_tensor_data(mb, "mb_bin_slot_len", p)
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[tpu_pack] {tag} tiers={padded} bin_slot_len={bin_slot_len}", flush=True)
+    return padded
+
+
 def log_micro_batch_fill(
     data: TensorDict, num_micro_batches: int, static_len: int, dp_group: Any, tag: str = ""
 ) -> Optional[float]:

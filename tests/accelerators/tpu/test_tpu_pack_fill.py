@@ -43,3 +43,35 @@ def test_log_micro_batch_fill_uses_global_token_num():
 def test_log_micro_batch_fill_skips_without_row_length(capsys):
     assert log_micro_batch_fill(_nested_batch([10, 20]), 1, 0, None) is None
     assert capsys.readouterr().out == ""
+
+
+def test_sort_micro_batches_by_tokens_fullest_first():
+    from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import sort_micro_batches_by_tokens
+
+    mbs = [_nested_batch([5]), _nested_batch([30, 10]), _nested_batch([20])]
+    sorted_mbs, sorted_idx = sort_micro_batches_by_tokens(mbs, [[0], [1, 2], [3]])
+    assert [int(mb["input_ids"].values().numel()) for mb in sorted_mbs] == [40, 20, 5]
+    assert sorted_idx == [[1, 2], [3], [0]]
+    _, none_idx = sort_micro_batches_by_tokens(mbs, None)
+    assert none_idx is None
+
+
+def test_assign_tier_bin_slots_marks_small_tiers(capsys):
+    from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
+        assign_tier_bin_slots,
+        bin_slot_permutation,
+        resolve_static_micro_batch_len,
+    )
+
+    full, small = _nested_batch([40, 20]), _nested_batch([10, 6])
+    tu.assign_non_tensor_data(full, "tpu_padded_seq_len", 64)
+    tu.assign_non_tensor_data(small, "tpu_padded_seq_len", 32)
+    assert assign_tier_bin_slots([full, small], 64, tag="t") == [64, 32]
+    assert "[tpu_pack] t tiers=[64, 32] bin_slot_len=64" in capsys.readouterr().out
+    assert int(tu.get_non_tensor_data(data=full, key="mb_bin_slot_len", default=0) or 0) == 0
+    assert int(tu.get_non_tensor_data(data=small, key="mb_bin_slot_len", default=0)) == 32
+    # The tier-sized single bin holds every sequence of the micro-batch.
+    slot_src, contig_src, _ = bin_slot_permutation(small["input_ids"].offsets(), padded_len=32, bin_len=32)
+    assert torch.equal(slot_src[contig_src], torch.arange(32))
+    assert resolve_static_micro_batch_len(16, 8, static_lens=[32, 64]) == 32
+    assert resolve_static_micro_batch_len(40, 8, static_lens=[32, 64]) == 64

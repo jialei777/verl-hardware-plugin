@@ -3650,7 +3650,9 @@ def test_forward_backward_batch_bin_packing_respects_static_micro_batch_lens():
     import verl_hardware_plugin.accelerators.tpu.engines.torchtitan_tpu as torchtitan_tpu_mod
     from verl_hardware_plugin.accelerators.tpu.engines import tpu_utils
 
-    def _run_with_bins(tpu_kwargs: dict) -> tuple[bool, int | None, list[int | None]]:
+    def _run_with_bins(
+        tpu_kwargs: dict, mb_lens: tuple[int, ...] = (17000,), slots: Optional[list] = None
+    ) -> tuple[bool, int | None, list[int | None]]:
         eng = object.__new__(TorchTitanTPUEngine)
         eng.parallel_dims = SimpleNamespace(tp_enabled=False, cp_enabled=False, pp_enabled=False)
         eng.engine_config = SimpleNamespace(
@@ -3676,6 +3678,8 @@ def test_forward_backward_batch_bin_packing_respects_static_micro_batch_lens():
 
         def _fake_step(mb: TensorDict, loss_function: object, forward_only: bool, **_kw: object):
             seen.append(tu.get_non_tensor_data(mb, "tpu_padded_seq_len", None))
+            if slots is not None:
+                slots.append(tu.get_non_tensor_data(mb, "mb_bin_slot_len", None))
             return torch.ones((), requires_grad=True), {"model_output": {}, "loss": 0.0, "metrics": {}}
 
         eng.forward_step = _fake_step  # type: ignore[method-assign]
@@ -3701,7 +3705,21 @@ def test_forward_backward_batch_bin_packing_respects_static_micro_batch_lens():
 
         def _fake_bin_pack(*, data, dp_group, bin_len, num_bins):
             bin_calls.append(num_bins)
-            return [mb_a], [[0]]
+            if mb_lens == (17000,):
+                return [mb_a], [[0]]
+            mbs = [
+                TensorDict(
+                    {
+                        "input_ids": torch.nested.as_nested_tensor(
+                            [torch.zeros(n, dtype=torch.int64)], layout=torch.jagged
+                        ),
+                        "loss_mask": torch.ones((1, 4), dtype=torch.int64),
+                    },
+                    batch_size=[1],
+                )
+                for n in mb_lens
+            ]
+            return mbs, [[i] for i in range(len(mbs))]
 
         with (
             mock.patch.object(tpu_utils, "pack_micro_batches_into_bins", side_effect=_fake_bin_pack),
@@ -3720,6 +3738,18 @@ def test_forward_backward_batch_bin_packing_respects_static_micro_batch_lens():
     # Multi-tier static_micro_batch_lens=[20480, 32768] skips fixed-bin packing and snaps to tier 20480.
     used_bins, num_bins, padded = _run_with_bins({"seq_bucket_size": 2048, "static_micro_batch_lens": [20480, 32768]})
     assert used_bins is False and num_bins is None and padded == [20480]
+
+    # Multi-tier whose smaller tiers fit one bin and whose largest tier is a multiple of the bin keeps bin packing
+    # (bins of the largest tier); the 17000-token micro-batch snaps to 32768.
+    used_bins, num_bins, padded = _run_with_bins({"seq_bucket_size": 2048, "static_micro_batch_lens": [8192, 32768]})
+    assert used_bins is True and num_bins == 2 and padded == [32768]
+    # Partially filled micro-batches go last (fullest first) and snap to the small tier, running as one row of it.
+    slots: list = []
+    used_bins, num_bins, padded = _run_with_bins(
+        {"seq_bucket_size": 2048, "static_micro_batch_lens": [8192, 32768]}, mb_lens=(5000, 17000), slots=slots
+    )
+    assert used_bins is True and num_bins == 2 and padded == [32768, 8192]
+    assert slots == [None, 8192]
 
 
 def _hf_export_tensors() -> dict[str, torch.Tensor]:

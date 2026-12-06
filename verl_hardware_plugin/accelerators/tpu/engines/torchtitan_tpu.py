@@ -1933,9 +1933,24 @@ class TorchTitanTPUEngine(BaseEngine):
             static_len = int(tpu_options.static_log_prob_micro_batch_len)
             static_lens = None
         bin_slot_len = int(getattr(self, "_bin_slot_len", 0) or 0)
-        effective_bin_static_len = (
-            static_len if static_len else (int(static_lens[0]) if static_lens and len(static_lens) == 1 else 0)
+        # Multi-tier static_micro_batch_lens keeps static-bin packing when the largest tier is a multiple of the bin
+        # length and every smaller tier fits in one bin: micro-batches are packed into bins of the largest tier, then
+        # each one snaps (across ranks) to the smallest tier that holds it; a smaller tier runs as one row of its own
+        # length (assign_tier_bin_slots). Otherwise multi-tier falls back to verl's dynamic micro-batching.
+        tier_list = sorted(int(x) for x in static_lens) if static_lens else []
+        multi_tier_bins = bool(
+            not static_len
+            and len(tier_list) > 1
+            and bin_slot_len > 0
+            and tier_list[-1] % bin_slot_len == 0
+            and all(t <= bin_slot_len for t in tier_list[:-1])
         )
+        if static_len:
+            effective_bin_static_len = static_len
+        elif len(tier_list) == 1 or multi_tier_bins:
+            effective_bin_static_len = tier_list[-1]
+        else:
+            effective_bin_static_len = 0
         use_bins = bool(
             bin_slot_len > 0
             and effective_bin_static_len >= bin_slot_len
@@ -1952,6 +1967,12 @@ class TorchTitanTPUEngine(BaseEngine):
                 bin_len=bin_slot_len,
                 num_bins=effective_bin_static_len // bin_slot_len,
             )
+            if multi_tier_bins and len(micro_batches) > 1:
+                # Fullest first on every rank, so the partially filled micro-batches share the trailing indices and
+                # their cross-rank MAX can snap to a smaller tier. Gradient accumulation is order-independent.
+                from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import sort_micro_batches_by_tokens
+
+                micro_batches, indices = sort_micro_batches_by_tokens(micro_batches, indices)
         else:
             micro_batches, indices = prepare_micro_batches(
                 data=data,
@@ -1964,7 +1985,7 @@ class TorchTitanTPUEngine(BaseEngine):
             log_micro_batch_fill(
                 data,
                 len(micro_batches),
-                static_len,
+                effective_bin_static_len,
                 dp_group,
                 tag="fwd" if forward_only else "fwd_bwd",
             )
@@ -2014,6 +2035,10 @@ class TorchTitanTPUEngine(BaseEngine):
             )
         elif bucket_rows:
             align_micro_batch_num_seqs(micro_batches, static_num_seqs=static_num_seqs)
+        if use_bins and multi_tier_bins:
+            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import assign_tier_bin_slots
+
+            assign_tier_bin_slots(micro_batches, bin_slot_len, tag="fwd" if forward_only else "fwd_bwd")
         if allow_auto_row_slot:
             gdn_slot_schedule.plan_micro_batch_gdn_slots(
                 micro_batches,

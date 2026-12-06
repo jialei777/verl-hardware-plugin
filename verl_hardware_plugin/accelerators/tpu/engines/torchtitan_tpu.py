@@ -2168,6 +2168,7 @@ class TorchTitanTPUEngine(BaseEngine):
             tokens=batch_num_tokens,
         )
         output_lst = []
+        self._ep_drop_pending = []
         with timeline_ctx, tpu_eager_mode_context(self._tpu_eager_mode):
             if os.getenv("VERL_TPU_ASYNC_MB_ENQUEUE", "0") == "1" and len(micro_batches) > 1:
                 enqueued = [
@@ -2185,9 +2186,49 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                     )
         _backfill_empty_micro_batch_metrics(self, output_lst)
+        pending, self._ep_drop_pending = self._ep_drop_pending, None
+        self._check_ep_dropped_routes(pending)
         # A real step ran on the precompiled graph (or retraced it): the trace is no longer provisional.
         setattr(self, train_step_precompile.PROVISIONAL_ATTR, False)
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+
+    def _check_ep_dropped_routes(self, drop_stats: Optional[list[Any]]) -> Optional[int]:
+        """Logs ``[ep_drop] step=N dropped=K`` (global dropped EP routes of this mini-batch) and raises if K > 0.
+
+        Reads the per-micro-batch ``[n_moe_layers, 2]`` ``[dropped, total]`` counts the traced step already returns
+        (TorchTitan's capacity-bounded EP drop stats) only after every micro-batch of the mini-batch has run and its
+        log-probs were fetched: one small device-to-host copy per micro-batch and one CPU all-reduce, no sync inside
+        the compiled step. ``VERL_TPU_EP_FAIL_ON_DROP=0`` logs without raising. Returns K (``None`` when unavailable).
+        """
+        if not drop_stats:
+            return None
+        if getattr(self, "_in_train_step_precompile", False):
+            step: Any = "precompile"
+        else:
+            self._ep_drop_step = int(getattr(self, "_ep_drop_step", 0) or 0) + 1
+            step = self._ep_drop_step
+        if any(t is None for t in drop_stats):
+            if not getattr(self, "_ep_drop_warned", False):
+                self._ep_drop_warned = True
+                logger.warning("[ep_drop] TorchTitan returned no EP drop stats; dropped-route check skipped")
+            return None
+        local = 0
+        for t in drop_stats:
+            if hasattr(t, "to_local"):
+                t = t.to_local()
+            local += int(t.detach().cpu().to(torch.int64)[..., 0].sum().item())
+        total = torch.tensor([local], dtype=torch.int64)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM)
+        dropped = int(total.item())
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(f"[ep_drop] step={step} dropped={dropped} micro_batches={len(drop_stats)}", flush=True)
+        if dropped > 0 and step != "precompile" and os.getenv("VERL_TPU_EP_FAIL_ON_DROP", "1") != "0":
+            raise RuntimeError(
+                f"[ep_drop] step={step}: {dropped} expert-parallel routes were dropped (the run must be dropless; "
+                "use ep_overflow_mode='chunked' or set VERL_TPU_EP_FAIL_ON_DROP=0 to only log)"
+            )
+        return dropped
 
     def _annotate_graph_extra_spmd_types(self, input_dict: dict[str, Any]) -> None:
         if getattr(self.parallel_dims, "world_mesh", None) is None:
@@ -2389,6 +2430,11 @@ class TorchTitanTPUEngine(BaseEngine):
             graph_loss = self.trainer.forward_backward_step(
                 input_dict=input_dict, global_valid_tokens=global_valid_tokens
             )
+        # The traced step's per-layer EP [dropped, total] route counts (a device tensor, read after the step).
+        drop_stats = getattr(self.trainer, "_ep_drop_stats_L2", None)
+        pending = getattr(self, "_ep_drop_pending", None)
+        if pending is not None:
+            pending.append(drop_stats)
         log_probs = self.trainer.last_loss_metrics[graph_trainer_mode.LOG_PROBS_METRIC]
         return (log_probs, graph_loss, micro_batch, output_args, eager_scalars, full_padded_len)
 

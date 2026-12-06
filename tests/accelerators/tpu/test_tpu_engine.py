@@ -2876,15 +2876,28 @@ def test_configure_model_spec_forwards_ep_options_to_torchtitan():
         ),
         mock.patch.object(tpu_model_kernels, "_qwen3_5_config_registry", return_value=fake_reg),
     ):
-        tpu_model_kernels.configure_model_spec(
-            fake_spec,
-            frozenset({"moe"}),
-            expert_parallel_degree=8,
-            ep_transport="ragged_all_to_all",
-            ep_capacity_factor=2.0,
-            ep_token_chunks=4,
-            ep_paired_grouped_mm=True,
-        )
+        # A capacity factor without ep_overflow_mode='chunked' can drop routes: rejected unless explicitly allowed.
+        with pytest.raises(ValueError, match="can drop routes"):
+            tpu_model_kernels.configure_model_spec(
+                fake_spec,
+                frozenset({"moe"}),
+                expert_parallel_degree=8,
+                ep_transport="ragged_all_to_all",
+                ep_capacity_factor=2.0,
+                ep_token_chunks=4,
+                ep_paired_grouped_mm=True,
+            )
+        calls.clear()
+        with mock.patch.dict(os.environ, {"VERL_TPU_EP_ALLOW_DROP": "1"}):
+            tpu_model_kernels.configure_model_spec(
+                fake_spec,
+                frozenset({"moe"}),
+                expert_parallel_degree=8,
+                ep_transport="ragged_all_to_all",
+                ep_capacity_factor=2.0,
+                ep_token_chunks=4,
+                ep_paired_grouped_mm=True,
+            )
         assert exp.use_pallas_paired_grouped_mm is True  # kept under EP
         tpu_model_kernels.configure_model_spec(fake_spec, frozenset({"moe"}), expert_parallel_degree=8)
         assert exp.use_pallas_paired_grouped_mm is False  # default: unpaired under EP
@@ -2901,6 +2914,84 @@ def test_configure_model_spec_forwards_ep_options_to_torchtitan():
         ),
         dict(ep_degree=8, ep_transport=None, ep_capacity_factor=None, num_token_chunks=None, paired_grouped_mm=False),
     ]
+
+
+def test_configure_qwen3_5_expert_parallel_requires_chunked_overflow_with_capacity(monkeypatch, caplog):
+    """EP + ep_capacity_factor must resolve to ep_overflow_mode='chunked' (dropless); the mode is logged."""
+    import logging
+
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels
+
+    class _DispCfg:
+        def __init__(self):
+            self.ep_overflow_mode = "drop"
+
+    disp = [_DispCfg(), _DispCfg()]
+    fake_disp_mod = SimpleNamespace(TpuAllToAllTokenDispatcher=SimpleNamespace(Config=_DispCfg))
+    fake_spec = SimpleNamespace(
+        model=SimpleNamespace(traverse=lambda cls: [(None, d, None, None) for d in disp] if cls is _DispCfg else [])
+    )
+    seen: list[dict] = []
+
+    def use_expert_parallel(
+        model_config,
+        *,
+        ep_degree,
+        ep_transport=None,
+        ep_capacity_factor=None,
+        num_token_chunks=None,
+        paired_grouped_mm=None,
+        ep_overflow_mode=None,
+    ):
+        seen.append(dict(ep_overflow_mode=ep_overflow_mode))
+        if ep_overflow_mode is not None:
+            for d in disp:
+                d.ep_overflow_mode = ep_overflow_mode
+
+    fake_ep = SimpleNamespace(use_expert_parallel=use_expert_parallel)
+    monkeypatch.setitem(sys.modules, "torchtitan.experiments.tpu.components.expert_parallel", fake_ep)
+    monkeypatch.setattr(tpu_model_kernels, "_import_tpu_token_dispatcher", lambda: fake_disp_mod)
+    monkeypatch.delenv("VERL_TPU_EP_ALLOW_DROP", raising=False)
+
+    monkeypatch.delenv("VERL_TPU_EP_OVERFLOW_MODE", raising=False)
+    with pytest.raises(ValueError, match="ep_overflow_mode='drop' can drop routes"):
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(fake_spec, expert_parallel_degree=8, ep_capacity_factor=3.0)
+
+    monkeypatch.setenv("VERL_TPU_EP_OVERFLOW_MODE", "chunked")
+    with caplog.at_level(logging.INFO, logger=tpu_model_kernels.logger.name):
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(fake_spec, expert_parallel_degree=8, ep_capacity_factor=3.0)
+    assert seen[-1] == {"ep_overflow_mode": "chunked"}
+    assert any("overflow_mode=chunked" in r.getMessage() for r in caplog.records)
+
+    # Dropless without a capacity factor, or EP = 1: no guard.
+    disp[0].ep_overflow_mode = disp[1].ep_overflow_mode = "drop"
+    monkeypatch.delenv("VERL_TPU_EP_OVERFLOW_MODE", raising=False)
+    tpu_model_kernels.configure_qwen3_5_expert_parallel(fake_spec, expert_parallel_degree=8, ep_capacity_factor=None)
+    # Mixed modes are rejected.
+    disp[1].ep_overflow_mode = "chunked"
+    with pytest.raises(ValueError, match="mixed:chunked,drop"):
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(fake_spec, expert_parallel_degree=8, ep_capacity_factor=3.0)
+
+
+def test_check_ep_dropped_routes_logs_and_raises(monkeypatch, capsys):
+    """[ep_drop] sums the traced step's per-micro-batch drop stats after the step and fails fast on any drop."""
+    eng = object.__new__(TorchTitanTPUEngine)
+    zero = torch.tensor([[0, 100], [0, 100]], dtype=torch.int32)
+    some = torch.tensor([[0, 100], [3, 100]], dtype=torch.int32)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    assert eng._check_ep_dropped_routes([zero, zero]) == 0
+    assert "[ep_drop] step=1 dropped=0 micro_batches=2" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="3 expert-parallel routes were dropped"):
+        eng._check_ep_dropped_routes([zero, some])
+    monkeypatch.setenv("VERL_TPU_EP_FAIL_ON_DROP", "0")
+    assert eng._check_ep_dropped_routes([some]) == 3
+    assert "[ep_drop] step=3 dropped=3" in capsys.readouterr().out
+    monkeypatch.delenv("VERL_TPU_EP_FAIL_ON_DROP")
+    eng._in_train_step_precompile = True
+    assert eng._check_ep_dropped_routes([some]) == 3  # synthetic precompile step: logged, never raises
+    eng._in_train_step_precompile = False
+    assert eng._check_ep_dropped_routes([None]) is None
+    assert eng._check_ep_dropped_routes([]) is None
 
 
 def test_torchtitan_head_compatibility_for_kda_multi_mesh_and_ep_simple_fsdp(monkeypatch):

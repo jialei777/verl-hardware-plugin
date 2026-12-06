@@ -377,6 +377,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     on_tpu = device_api.accelerator_is_tpu()
     result: dict[str, Any]
     with timeline.span("precompile_train_step", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+        engine._in_train_step_precompile = True
         try:
             for _, data, _ in tier_batches:
                 engine.optimizer_zero_grad()
@@ -395,6 +396,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
             _restore_pinned_state(engine, untraced)
             result = {"status": "failed", "error": repr(exc)}
         finally:
+            engine._in_train_step_precompile = False
             engine.optimizer_zero_grad()
             _restore_buffers(buffers)
             _restore_attrs(engine, engine_outputs)

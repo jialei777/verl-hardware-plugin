@@ -337,17 +337,56 @@ def configure_qwen3_5_expert_parallel(
         paired_grouped_mm=paired_grouped_mm,
         **extra,
     )
+    overflow_mode = resolved_ep_overflow_mode(model_spec, extra, supported="ep_overflow_mode" in _ep_params)
     if extra:
         logger.warning("torchtitan EP: experimental EP knobs %s", extra)
     logger.info(
-        "torchtitan EP: ep=%d, transport=%s, capacity_factor=%s, num_token_chunks=%s, paired grouped mm=%s",
+        "torchtitan EP: ep=%d, transport=%s, capacity_factor=%s, overflow_mode=%s, num_token_chunks=%s, "
+        "paired grouped mm=%s",
         expert_parallel_degree,
         ep_transport or "auto",
         ep_capacity_factor,
+        overflow_mode,
         num_token_chunks,
         paired_grouped_mm,
     )
+    if (
+        expert_parallel_degree > 1
+        and ep_capacity_factor is not None
+        and overflow_mode != "chunked"
+        and os.environ.get("VERL_TPU_EP_ALLOW_DROP", "0") != "1"
+    ):
+        raise ValueError(
+            f"torchtitan EP: ep_capacity_factor={ep_capacity_factor} with ep_overflow_mode={overflow_mode!r} can drop "
+            "routes past the capacity. Set VERL_TPU_EP_OVERFLOW_MODE=chunked (dropless; Ring-of-Experts), drop "
+            "ep_capacity_factor (dropless worst-case buffer), or set VERL_TPU_EP_ALLOW_DROP=1 to accept drops."
+        )
     return bool(paired_grouped_mm)
+
+
+def resolved_ep_overflow_mode(model_spec: Any, extra: dict[str, Any], *, supported: bool) -> str:
+    """The ``ep_overflow_mode`` the model's TPU EP dispatchers will run with after ``use_expert_parallel``.
+
+    Reads it from the ``TpuAllToAllTokenDispatcher`` configs on ``model_spec.model`` when they are reachable;
+    otherwise falls back to the requested value, TorchTitan's default ``"drop"``, or ``"unsupported"`` when the
+    installed TorchTitan has no ``ep_overflow_mode`` (it can only drop).
+    """
+    modes: set[str] = set()
+    try:
+        dispatcher_cfg = _import_tpu_token_dispatcher().TpuAllToAllTokenDispatcher.Config
+        for _, cfg, _, _ in model_spec.model.traverse(dispatcher_cfg):
+            mode = getattr(cfg, "ep_overflow_mode", None)
+            if isinstance(mode, str):
+                modes.add(mode)
+    except Exception:  # noqa: BLE001 - older TorchTitan / fake model specs: fall back to the requested value.
+        modes = set()
+    if len(modes) == 1:
+        return next(iter(modes))
+    if modes:
+        return "mixed:" + ",".join(sorted(modes))
+    if not supported:
+        return "unsupported"
+    return str(extra.get("ep_overflow_mode") or "drop")
 
 
 def is_qwen3_moe(torchtitan_name: str, hf_config: Any) -> bool:
